@@ -24,6 +24,7 @@ public class CsvInjector : IPatcher
     public event Action<string>? OnLog;
     public event Action<string>? OnStatus;
     public bool AbortOnFailure { get; set; }
+    public int ReconstructionParallelism { get; set; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
 
     private class DataJson
     {
@@ -173,192 +174,212 @@ public class CsvInjector : IPatcher
 
         try
         {
-            using (var lumina = new Lumina.GameData(sqpackPath))
+            // Each worker owns its reader; Lumina instances are never shared across threads.
             {
-                var injectionQueue = new List<(string target, byte[] data, bool isTex, uint pHash, uint fHash, string domain, string repoFolder)>();
+                var prepared = new List<(string target, byte[] data, bool isTex, uint pHash, uint fHash, string domain, string repoFolder)>[allFiles.Length];
 
                 OnLog?.Invoke($"  [Reconstruct] Preparing {allFiles.Length} assets for injection...");
-                int reconstructedCount = 0;
-                int skippedCount = 0;
                 int processedFiles = 0;
                 var reconstructionUpdates = System.Diagnostics.Stopwatch.StartNew();
                 string previousPreparationStage = "";
 
-                // Process resource files
-                foreach (var file in allFiles)
+                object progressGate = new();
+                int totalReconstructed = 0, totalSkipped = 0;
+                var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(ReconstructionParallelism, 1, 4), CancellationToken = ct };
+                OnLog?.Invoke($"  [Reconstruct] Workers: {options.MaxDegreeOfParallelism}");
+                Parallel.For(0, allFiles.Length, options,
+                    () => new Lumina.GameData(sqpackPath),
+                    (fileIndex, loopState, lumina) =>
                 {
                     ct.ThrowIfCancellationRequested();
-                    progress?.Report(50.0 * processedFiles++ / allFiles.Length);
-                    string preparationStage = IsFontAsset(file) ? "폰트 적용 준비" : "텍스트 적용 준비";
-                    if (preparationStage != previousPreparationStage || reconstructionUpdates.ElapsedMilliseconds >= 250)
+                    var file = allFiles[fileIndex];
+                    var injectionQueue = new List<(string target, byte[] data, bool isTex, uint pHash, uint fHash, string domain, string repoFolder)>();
+                    int reconstructedCount = 0, skippedCount = 0;
+                    try
                     {
-                        if (preparationStage != previousPreparationStage) OnLog?.Invoke(preparationStage + " 중...");
-                        OnStatus?.Invoke($"{preparationStage} 중... {processedFiles:N0}/{allFiles.Length:N0}");
-                        previousPreparationStage = preparationStage;
-                        reconstructionUpdates.Restart();
-                    }
-                    var extension = Path.GetExtension(file).ToLowerInvariant();
-                    var relFile = Path.GetRelativePath(csvResourcePath, file).Replace('\\', '/').ToLowerInvariant();
+                        var extension = Path.GetExtension(file).ToLowerInvariant();
+                        var relFile = Path.GetRelativePath(csvResourcePath, file).Replace('\\', '/').ToLowerInvariant();
 
-                    // Normalize: remove prefix to get internal path
-                    string internalPath = relFile;
-                    if (internalPath.StartsWith("rawexd/")) internalPath = internalPath.Substring(7);
-                    
-                    // Compatibility Mode Filter (File Level)
-                    if (useCompatibilityMode && fileExclusions.Contains(internalPath))
-                    {
-                        OnLog?.Invoke($"    [Compatibility] Skipping file: {relFile}");
-                        skippedCount++;
-                        continue;
-                    }
-                    
-                    if (extension == ".csv") 
-                    {
-                        // CSV sheets are merged with original .exd data
-                        string sheetName = internalPath;
-                        if (sheetName.StartsWith("exd/")) sheetName = sheetName.Substring(4);
-                        if (sheetName.EndsWith(".csv")) sheetName = sheetName.Substring(0, sheetName.Length - 4);
+                        // Normalize: remove prefix to get internal path
+                        string internalPath = relFile;
+                        if (internalPath.StartsWith("rawexd/")) internalPath = internalPath.Substring(7);
 
-                        try {
-                            var patchData = CsvReader.Read(file);
+                        // Compatibility Mode Filter (File Level)
+                        if (useCompatibilityMode && fileExclusions.Contains(internalPath))
+                        {
+                            OnLog?.Invoke($"    [Compatibility] Skipping file: {relFile}");
+                            skippedCount++;
+                            return lumina;
+                        }
 
-                            // Compatibility: Filter rows by key
-                            if (useCompatibilityMode && keyExclusions.TryGetValue(internalPath, out var keysToRemove))
-                            {
-                                int removedCount = 0;
-                                foreach (var key in keysToRemove)
+                        if (extension == ".csv")
+                        {
+                            // CSV sheets are merged with original .exd data
+                            string sheetName = internalPath;
+                            if (sheetName.StartsWith("exd/")) sheetName = sheetName.Substring(4);
+                            if (sheetName.EndsWith(".csv")) sheetName = sheetName.Substring(0, sheetName.Length - 4);
+
+                            try {
+                                var patchData = CsvReader.Read(file);
+
+                                // Compatibility: Filter rows by key
+                                if (useCompatibilityMode && keyExclusions.TryGetValue(internalPath, out var keysToRemove))
                                 {
-                                    if (patchData.Rows.Remove(key))
+                                    int removedCount = 0;
+                                    foreach (var key in keysToRemove)
                                     {
-                                        removedCount++;
-                                    }
-                                }
-                                if (removedCount > 0)
-                                {
-                                    OnLog?.Invoke($"    [Compatibility] Removed {removedCount} rows from {relFile} (Key Filter)");
-                                }
-                            }
-                            
-                            var exhPath = $"exd/{sheetName}.exh";
-                            var exhFile = lumina.GetFile(exhPath);
-                            if (exhFile != null) {
-                                var schema = ParseExhSchema(exhFile.Data);
-                                foreach (var pageInfo in schema.PageTable) {
-                                    // Match the EXD file for the requested language
-                                    string[] probeSuffixes = { $"_{langSuffix}", "" };
-                                    bool pageFound = false;
-                                    foreach (var suffix in probeSuffixes)
-                                    {
-                                        string testFile = $"exd/{sheetName}_{pageInfo.StartId}{suffix}.exd";
-                                        
-                                        // Let Lumina find the file first - it's more reliable for expansion routing
-                                        var exdFile = lumina.GetFile(testFile);
-                                        if (exdFile != null)
+                                        if (patchData.Rows.Remove(key))
                                         {
-                                            string folder = Path.GetDirectoryName(testFile).Replace('\\', '/').ToLowerInvariant();
-                                            uint ph = FFXIVHash.Calc(folder);
-                                            uint fh = FFXIVHash.Calc(Path.GetFileName(testFile));
-                                            ulong fullHash = (ulong)ph << 32 | fh;
-
-                                            if (repositoryMap.TryGetValue(fullHash, out var info))
-                                            {
-                                                HashSet<int>? currentOffsetExclusions = null;
-                                                offsetExclusions.TryGetValue(internalPath, out currentOffsetExclusions);
-
-                                                byte[] injectionData = ExdReconstructor.Merge(exdFile.Data, patchData, schema, currentOffsetExclusions);
-                                                injectionQueue.Add((testFile, injectionData, false, ph, fh, info.domain, info.folder));
-                                                reconstructedCount++;
-                                                pageFound = true;
-                                                break;
-                                            }
-                                            else
-                                            {
-                                                // Fallback to ffxiv/0a0000 if discovery missed it (should not happen for basic EXDs)
-                                                injectionQueue.Add((testFile, ExdReconstructor.Merge(exdFile.Data, patchData, schema), false, ph, fh, "0a0000", "ffxiv"));
-                                                reconstructedCount++;
-                                                pageFound = true;
-                                                break;
-                                            }
+                                            removedCount++;
                                         }
                                     }
-                                    if (!pageFound) {
-                                        OnLog?.Invoke($"    [Debug] No page found for {sheetName}_{pageInfo.StartId} (EXD could not be found via Lumina)");
-                                        skippedCount++;
+                                    if (removedCount > 0)
+                                    {
+                                        OnLog?.Invoke($"    [Compatibility] Removed {removedCount} rows from {relFile} (Key Filter)");
                                     }
                                 }
-                            } else {
-                                OnLog?.Invoke($"    [Warning] Could not find EXH definition for {sheetName}. Skipping.");
+
+                                var exhPath = $"exd/{sheetName}.exh";
+                                var exhFile = lumina.GetFile(exhPath);
+                                if (exhFile != null) {
+                                    var schema = ParseExhSchema(exhFile.Data);
+                                    foreach (var pageInfo in schema.PageTable) {
+                                        // Match the EXD file for the requested language
+                                        string[] probeSuffixes = { $"_{langSuffix}", "" };
+                                        bool pageFound = false;
+                                        foreach (var suffix in probeSuffixes)
+                                        {
+                                            string testFile = $"exd/{sheetName}_{pageInfo.StartId}{suffix}.exd";
+
+                                            // Let Lumina find the file first - it's more reliable for expansion routing
+                                            var exdFile = lumina.GetFile(testFile);
+                                            if (exdFile != null)
+                                            {
+                                                string folder = Path.GetDirectoryName(testFile).Replace('\\', '/').ToLowerInvariant();
+                                                uint ph = FFXIVHash.Calc(folder);
+                                                uint fh = FFXIVHash.Calc(Path.GetFileName(testFile));
+                                                ulong fullHash = (ulong)ph << 32 | fh;
+
+                                                if (repositoryMap.TryGetValue(fullHash, out var info))
+                                                {
+                                                    HashSet<int>? currentOffsetExclusions = null;
+                                                    offsetExclusions.TryGetValue(internalPath, out currentOffsetExclusions);
+
+                                                    byte[] injectionData = ExdReconstructor.Merge(exdFile.Data, patchData, schema, currentOffsetExclusions);
+                                                    injectionQueue.Add((testFile, injectionData, false, ph, fh, info.domain, info.folder));
+                                                    reconstructedCount++;
+                                                    pageFound = true;
+                                                    break;
+                                                }
+                                                else
+                                                {
+                                                    // Fallback to ffxiv/0a0000 if discovery missed it (should not happen for basic EXDs)
+                                                    injectionQueue.Add((testFile, ExdReconstructor.Merge(exdFile.Data, patchData, schema), false, ph, fh, "0a0000", "ffxiv"));
+                                                    reconstructedCount++;
+                                                    pageFound = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!pageFound) {
+                                            OnLog?.Invoke($"    [Debug] No page found for {sheetName}_{pageInfo.StartId} (EXD could not be found via Lumina)");
+                                            skippedCount++;
+                                        }
+                                    }
+                                } else {
+                                    OnLog?.Invoke($"    [Warning] Could not find EXH definition for {sheetName}. Skipping.");
+                                    skippedCount++;
+                                }
+                            } catch (Exception ex) when (ex is not OperationCanceledException) {
+                                OnLog?.Invoke($"    [Error] Failed to reconstruct {sheetName}: {ex}");
+                                if (AbortOnFailure) throw;
                                 skippedCount++;
                             }
-                        } catch (Exception ex) {
-                            OnLog?.Invoke($"    [Error] Failed to reconstruct {sheetName}: {ex}");
-                            if (AbortOnFailure) throw;
-                            skippedCount++;
                         }
-                    }
-                    else if (extension == ".fdt" || extension == ".tex" || extension == ".exd")
-                    {
-                        // Loose assets (Fonts, Pre-built EXDs) are injected directly
-                        uint ph, fh;
-                        string parent, filename;
-                        
-                        string normalizedAssetPath = internalPath;
-                        if (normalizedAssetPath.StartsWith("font/")) normalizedAssetPath = "common/" + normalizedAssetPath;
-                        
-                        if (!normalizedAssetPath.Contains('/')) {
-                            // If fonts/files are in the root of the resource folder, check if they are likely fonts
-                            if (extension == ".tex" || extension == ".fdt") {
-                                parent = "common/font";
-                            } else {
-                                parent = "";
-                            }
-                            filename = normalizedAssetPath;
-                        } else {
-                            parent = normalizedAssetPath.Substring(0, normalizedAssetPath.LastIndexOf('/'));
-                            filename = normalizedAssetPath.Substring(normalizedAssetPath.LastIndexOf('/') + 1);
-                        }
-
-                        ph = FFXIVHash.Calc(parent);
-                        fh = FFXIVHash.Calc(filename);
-                        ulong fullHash = (ulong)ph << 32 | fh;
-                        
-                        if (repositoryMap.TryGetValue(fullHash, out var info))
+                        else if (extension == ".fdt" || extension == ".tex" || extension == ".exd")
                         {
-                            byte[] assetData = File.ReadAllBytes(file);
-                            if (extension == ".fdt")
+                            // Loose assets (Fonts, Pre-built EXDs) are injected directly
+                            uint ph, fh;
+                            string parent, filename;
+
+                            string normalizedAssetPath = internalPath;
+                            if (normalizedAssetPath.StartsWith("font/")) normalizedAssetPath = "common/" + normalizedAssetPath;
+
+                            if (!normalizedAssetPath.Contains('/')) {
+                                // If fonts/files are in the root of the resource folder, check if they are likely fonts
+                                if (extension == ".tex" || extension == ".fdt") {
+                                    parent = "common/font";
+                                } else {
+                                    parent = "";
+                                }
+                                filename = normalizedAssetPath;
+                            } else {
+                                parent = normalizedAssetPath.Substring(0, normalizedAssetPath.LastIndexOf('/'));
+                                filename = normalizedAssetPath.Substring(normalizedAssetPath.LastIndexOf('/') + 1);
+                            }
+
+                            ph = FFXIVHash.Calc(parent);
+                            fh = FFXIVHash.Calc(filename);
+                            ulong fullHash = (ulong)ph << 32 | fh;
+
+                            if (repositoryMap.TryGetValue(fullHash, out var info))
                             {
-                                try
+                                byte[] assetData = File.ReadAllBytes(file);
+                                if (extension == ".fdt")
                                 {
-                                    assetData = FontMerger.Repair(assetData);
-                                    OnLog?.Invoke($"    [Font] Repaired KNHD search tree for {internalPath}");
+                                    try
+                                    {
+                                        assetData = FontMerger.Repair(assetData);
+                                        OnLog?.Invoke($"    [Font] Repaired KNHD search tree for {internalPath}");
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        OnLog?.Invoke($"    [Warning] Failed to repair FDT {internalPath}: {ex.Message}");
+                                    }
                                 }
-                                catch (Exception ex)
-                                {
-                                    OnLog?.Invoke($"    [Warning] Failed to repair FDT {internalPath}: {ex.Message}");
-                                }
-                            }
-                            
-                            injectionQueue.Add((internalPath, assetData, extension == ".tex", ph, fh, info.domain, info.folder));
-                            reconstructedCount++;
-                        }
-                        else
-                        {
-                            // Fallback for common/font if not discovered but explicitly in font folder
-                            if (parent == "common/font") {
-                                injectionQueue.Add((normalizedAssetPath, File.ReadAllBytes(file), extension == ".tex", ph, fh, "000000", "ffxiv")); // Assume ffxiv repo for common/font fallback
+
+                                injectionQueue.Add((internalPath, assetData, extension == ".tex", ph, fh, info.domain, info.folder));
                                 reconstructedCount++;
-                            } else {
-                                skippedCount++;
-                                OnLog?.Invoke($"    [Warning] Could not find original asset for {internalPath} in any repository. Skipping.");
+                            }
+                            else
+                            {
+                                // Fallback for common/font if not discovered but explicitly in font folder
+                                if (parent == "common/font") {
+                                    injectionQueue.Add((normalizedAssetPath, File.ReadAllBytes(file), extension == ".tex", ph, fh, "000000", "ffxiv")); // Assume ffxiv repo for common/font fallback
+                                    reconstructedCount++;
+                                } else {
+                                    skippedCount++;
+                                    OnLog?.Invoke($"    [Warning] Could not find original asset for {internalPath} in any repository. Skipping.");
+                                }
                             }
                         }
                     }
-                }
+                    finally
+                    {
+                        prepared[fileIndex] = injectionQueue;
+                        Interlocked.Add(ref totalReconstructed, reconstructedCount);
+                        Interlocked.Add(ref totalSkipped, skippedCount);
+                        lock (progressGate)
+                        {
+                            processedFiles++;
+                            progress?.Report(50.0 * processedFiles / allFiles.Length);
+                            string stage = IsFontAsset(file) ? "폰트 적용 준비" : "텍스트 적용 준비";
+                            if (stage != previousPreparationStage || reconstructionUpdates.ElapsedMilliseconds >= 250)
+                            {
+                                OnStatus?.Invoke($"{stage} 중... {processedFiles:N0}/{allFiles.Length:N0}");
+                                previousPreparationStage = stage;
+                                reconstructionUpdates.Restart();
+                            }
+                        }
+                    }
+                    return lumina;
+                }, lumina => lumina.Dispose());
+                // Preserve input/page order so offsets and final output stay deterministic.
+                var injectionQueue = prepared.SelectMany(items => items).ToList();
 
-                OnLog?.Invoke($"  [Reconstruct] Completed: {reconstructedCount} queued, {skippedCount} skipped.");
+                OnLog?.Invoke($"  [Reconstruct] Completed: {totalReconstructed} queued, {totalSkipped} skipped.");
                 progress?.Report(50);
 
-                lumina.Dispose();
 
                 // Atomic Injection Stage
                 using var writer = new SqPackWriter(gamePath, OnLog);
