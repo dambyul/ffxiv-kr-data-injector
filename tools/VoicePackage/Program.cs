@@ -23,14 +23,14 @@ using var kr=new Lumina.GameData(Path.Combine(koRoot,"sqpack"));using var gl=new
 var json=new JsonSerializerOptions{PropertyNameCaseInsensitive=true,PropertyNamingPolicy=JsonNamingPolicy.CamelCase,WriteIndented=true};
 using var input=ZipFile.OpenRead(Path.Combine(audit,"korean-voice-candidates.zip"));
 var paths=File.ReadLines(Path.Combine(audit,"voice-mappings.tsv")).Skip(1).Select(l=>l.Split('\t')).Where(r=>r[3]=="candidate-unvalidated"&&r[1].EndsWith("_fr.scd",StringComparison.Ordinal)).GroupBy(r=>r[2]).ToArray();
-var mappings=new List<VoiceResourceManager.Entry>();var rejected=new List<string>();var unique=new HashSet<string>();int seen=0;
+var mappings=new List<VoiceResourceManager.Entry>();var rejected=new List<string>();var unique=new HashSet<string>();int seen=0,localNumberRelaxed=0;
 using(var zip=new ZipArchive(File.Create(Path.Combine(output,"voices.zip")),ZipArchiveMode.Create)) {
  foreach(var group in paths) {
   seen++;var source=kr.GetFile<ScdFile>(group.Key);if(source==null)throw new IOException("Korean source missing: "+group.Key);
   string sha=Convert.ToHexStringLower(SHA256.HashData(source.Data));
   foreach(var row in group) {
    if(sha!=row[5])throw new InvalidDataException("Audit source changed: "+group.Key);
-   string reason="";
+   string reason="";bool localNumberDiff=false;
    try {
     var target=gl.GetFile<ScdFile>(row[1])??throw new InvalidDataException("Global target missing");
     if(!source.Data.AsSpan(8,8).SequenceEqual(target.Data.AsSpan(8,8)))reason="version-platform";
@@ -38,7 +38,9 @@ using(var zip=new ZipArchive(File.Create(Path.Combine(output,"voices.zip")),ZipA
     else {
      for(int i=0;i<source.SoundDataCount;i++) {
       var a=source.GetSound(i).SoundBasicDesc;var b=target.GetSound(i).SoundBasicDesc;
-      if(a.TrackCount!=b.TrackCount||a.Type!=b.Type||a.LocalNumber!=b.LocalNumber||a.UserId!=b.UserId){reason="sound-routing";break;}
+      // LocalNumber is a per-language index, not a cue/track compatibility requirement.
+      localNumberDiff|=a.LocalNumber!=b.LocalNumber;
+      if(a.TrackCount!=b.TrackCount||a.Type!=b.Type||a.UserId!=b.UserId){reason="sound-routing";break;}
      }
      if(reason.Length==0)for(int i=0;i<source.AudioDataCount;i++) {
       var a=source.GetAudio(i).AudioBasicDesc;var b=target.GetAudio(i).AudioBasicDesc;
@@ -47,6 +49,7 @@ using(var zip=new ZipArchive(File.Create(Path.Combine(output,"voices.zip")),ZipA
     }
    } catch(Exception e) when(e is not OutOfMemoryException){reason="parse:"+e.GetType().Name;}
    if(reason.Length!=0){rejected.Add(row[1]+"\t"+group.Key+"\t"+reason);continue;}
+   if(localNumberDiff)localNumberRelaxed++;
    mappings.Add(new VoiceResourceManager.Entry{Target=row[1],Source=group.Key,Status="prepared",Sha256=sha,CacheFile=$"assets/{sha}.scd"});
    if(unique.Add(sha)) {
     var entry=zip.CreateEntry($"assets/{sha}.scd",CompressionLevel.Optimal);using var stream=entry.Open();stream.Write(source.Data);
@@ -69,4 +72,5 @@ using(var zip=ZipFile.OpenRead(Path.Combine(output,"voices.zip"))) {
 File.WriteAllLines(Path.Combine(output,"rejected.tsv"),new[]{"target\tkoreanSource\treason"}.Concat(rejected),new UTF8Encoding(true));
 File.WriteAllLines(Path.Combine(output,"mappings.tsv"),new[]{"target\tkoreanSource\tsha256"}.Concat(mappings.Select(e=>$"{e.Target}\t{e.Source}\t{e.Sha256}")),new UTF8Encoding(true));
 Console.WriteLine("Complete. No installation or publication. Playback timing remains unverified.");
+Console.WriteLine($"Accepted despite LocalNumber differences: {localNumberRelaxed}");
 static string Hash(string path){using var stream=File.OpenRead(path);return Convert.ToHexStringLower(SHA256.HashData(stream));}

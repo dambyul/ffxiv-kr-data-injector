@@ -101,6 +101,7 @@ CSV·이미지·음성·복원 원본은 `version.txt`(Staging은 `dev-version.t
 
 - 네이티브 로더 소스/빌드: `FFXIVInjector.Native/build.cmd` (빌드 후 Core의 내장 DLL 갱신)
 - 패키지 생성: `dotnet run --project tools/VoicePackage -- <audit directory> <KR game> <global game> <new output>`
+- 음성 호환 검사에서 언어별 `LocalNumber` 차이는 허용합니다. 사운드·트랙·오디오 개수, 트랙 종류 및 오디오 형식 검사는 유지합니다. 이 판정은 패키지 생성 도구에만 적용되므로 새 음성 패키지를 받으면 되며 주입기 업데이트는 필요하지 않습니다.
 - 패키지 전체 해제 검증: `dotnet run --project tools/VoicePackage -- verify <package directory> <new extraction directory>`
 - 게임 실행 중에도 실행 가능한 음성 전용 회귀 검사: `dotnet run --project FFXIVInjector.Tests -- --voice-only`
 - 배포: extractor에서 `python transform/voices.py <package directory> --publish`
